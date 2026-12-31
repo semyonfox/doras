@@ -1,0 +1,26 @@
+{
+ "kind": "sshc",
+ "connect_and_run_ms": {
+  "rtt0": 97,
+  "rtt100": 1187,
+  "round_trips": 10.9
+ },
+ "one_keystroke_4s": {
+  "packets": 167,
+  "bytes": 18154
+ },
+ "redraw_60fps_full_KBps": 187.0,
+ "redraw_60fps_scroll_KBps": 189.2,
+ "redraw_60fps_spinner_KBps": 10.5,
+ "echo_ms_loss0": {
+  "p50": 114,
+  "p95": 128,
+  "max": 145
+ },
+ "echo_ms_loss5": {
+  "p50": 155,
+  "p95": 309,
+  "max": 357
+ },
+ "ctrl_c_during_flood_5mbit_ms": 881
+}

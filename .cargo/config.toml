@@ -1,0 +1,4 @@
+[env]
+# the kernel already gives every process good randomness. gathering more from
+# cpu timing costs each new process tens of milliseconds before its first packet
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"

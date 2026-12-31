@@ -1,0 +1,26 @@
+{
+ "kind": "ssh",
+ "connect_and_run_ms": {
+  "rtt0": 100,
+  "rtt100": 1186,
+  "round_trips": 10.9
+ },
+ "one_keystroke_4s": {
+  "packets": 139,
+  "bytes": 14006
+ },
+ "redraw_60fps_full_KBps": 326.4,
+ "redraw_60fps_scroll_KBps": 327.4,
+ "redraw_60fps_spinner_KBps": 10.0,
+ "echo_ms_loss0": {
+  "p50": 116,
+  "p95": 127,
+  "max": 157
+ },
+ "echo_ms_loss5": {
+  "p50": 172,
+  "p95": 374,
+  "max": 504
+ },
+ "ctrl_c_during_flood_5mbit_ms": 1754
+}

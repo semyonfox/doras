@@ -1,0 +1,21 @@
+{
+ "kind": "mosh",
+ "one_keystroke_4s": {
+  "packets": 11,
+  "bytes": 1015
+ },
+ "redraw_60fps_full_KBps": 2.6,
+ "redraw_60fps_scroll_KBps": 10.6,
+ "redraw_60fps_spinner_KBps": 2.6,
+ "echo_ms_loss0": {
+  "p50": 110,
+  "p95": 158,
+  "max": 160
+ },
+ "echo_ms_loss5": {
+  "p50": 114,
+  "p95": 266,
+  "max": 453
+ },
+ "ctrl_c_during_flood_5mbit_ms": 125
+}
