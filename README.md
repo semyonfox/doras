@@ -108,7 +108,7 @@ Unpaired plain destinations use the compatibility client with a notice on stderr
 
 ## Use a terminal
 
-A paired destination with no command opens a new login shell. `doras box < script.sh` runs the script over a pipe instead. The usual `-t`, `-T`, `-n`, `-l` and `-v` flags work without OpenSSH. Port forwards, jump hosts and `-i` still need `--compat`. Use `tty` to choose a program, connection settings or prediction policy. Use [run](#run-a-command) when you need the exact output bytes.
+A paired destination with no command opens a new login shell. `doras box < script.sh` runs the script over a pipe instead. The usual `-t`, `-T`, `-n`, `-l`, `-v` and `-q` flags work without OpenSSH, and so do `-o BatchMode`, `ConnectTimeout`, `StrictHostKeyChecking`, `UserKnownHostsFile`, `ServerAliveInterval`, `ServerAliveCountMax` and `ControlPath=none`. The pinned host is always checked, whatever the host key options say. Port forwards, jump hosts and `-i` still need `--compat`. Use `tty` to choose a program, connection settings or prediction policy. Use [run](#run-a-command) when you need the exact output bytes.
 
 ```sh
 doras box
@@ -159,7 +159,7 @@ doras connections --close
 
 - `run` preserves each argument and leaves stdin alone unless given `--stdin` or `--script`. Scripts go to `/bin/sh -s`. Use `--script -` to read one from stdin.
 - Plain `doras box 'command'` runs shell syntax and forwards stdin. `doras -- run 'pwd'` selects a host called `run`.
-- Commands start in the account's home directory with a small environment. The first command on a connection reads PATH from your login shell. Shell functions and aliases are not exported.
+- Commands start in the account's home directory with the host's own settings, from `/etc/environment` and its locale file. The first command on a connection reads PATH from your login shell. Shell functions and aliases are not exported.
 - QUIC is preferred. If UDP fails, the client can use the same native protocol over TLS and TCP. Force either with `--transport quic` or `--transport tcp`. Login and the wait for the first command reply each have a five-second deadline by default. Change it with `--connect-timeout`.
 - Clients with a private runtime directory share a connection for three minutes idle and up to an hour of new calls. `--no-share` makes a fresh one. Closing a helper prevents new calls and lets active commands finish.
 - `run` waits for EOF or 200 ms of quiet on inherited pipes after the main process exits. It reports a detached pipe. Later output from a background child is discarded. Plain shell commands wait for EOF.

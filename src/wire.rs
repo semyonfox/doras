@@ -91,6 +91,9 @@ pub enum Input {
     End,
     Cancel,
     OutputCredit(u32),
+    // whoever read this stream has gone, like `head` after its last line. a host
+    // that doesn't know this one cancels the command
+    Closed { stderr: bool },
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]

@@ -32,7 +32,7 @@ use std::{
     process::ExitCode,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 
@@ -110,6 +110,15 @@ enum Action {
     Host(Vec<OsString>),
 }
 
+async fn shell(args: &[OsString]) -> Result<i32> {
+    match install::native(args)? {
+        Ok(native) => return client::Options::shell(native).await,
+        Err(obstacle) => install::check_options(args, &obstacle)?,
+    }
+    install::compatible(args)?;
+    Ok(0)
+}
+
 async fn run(mut args: Vec<OsString>) -> Result<i32> {
     let first = args.get(1).and_then(|s| s.to_str()).unwrap_or_default();
     if first == "--compat" {
@@ -121,12 +130,7 @@ async fn run(mut args: Vec<OsString>) -> Result<i32> {
     }
     let first = args.get(1).and_then(|s| s.to_str()).unwrap_or_default();
     if first.starts_with('-') && !first.starts_with("--") && !matches!(first, "-h" | "-V") {
-        if let Some(native) = install::native(&args[1..])? {
-            return client::Options::shell(native).await;
-        }
-        install::check_options(&args[1..])?;
-        install::compatible(&args[1..])?;
-        return Ok(0);
+        return shell(&args[1..]).await;
     }
     let cli = Cli::parse_from(args);
     match cli.action {
@@ -162,25 +166,7 @@ async fn run(mut args: Vec<OsString>) -> Result<i32> {
             parent,
             umask,
         } => session::serve(peer, dir, parent, umask).await?,
-        Action::Host(mut args) => {
-            let host = args
-                .first()
-                .and_then(|s| s.to_str())
-                .context("expected a host")?
-                .to_owned();
-            if config::Profile::find(&host)?.is_none() {
-                install::compatible(&args)?;
-            }
-            args.remove(0);
-            return client::Options::shell(install::Native {
-                host,
-                command: args,
-                tty: None,
-                stdin: true,
-                verbose: false,
-            })
-            .await;
-        }
+        Action::Host(args) => return shell(&args).await,
     }
     Ok(0)
 }

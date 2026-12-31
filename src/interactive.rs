@@ -206,7 +206,7 @@ impl Close {
 }
 
 impl Open {
-    pub fn shell(host: String, command: Vec<u8>, verbose: bool) -> Self {
+    pub fn shell(host: String, command: Vec<u8>, verbose: bool, connect_timeout: u64) -> Self {
         // the account's own shell interprets the command, as it does without -t
         let args = if command.is_empty() {
             vec![]
@@ -222,7 +222,7 @@ impl Open {
                 target: Target {
                     host,
                     transport: None,
-                    connect_timeout: 5,
+                    connect_timeout,
                 },
                 predict: Predict::Auto,
                 no_reconnect: false,

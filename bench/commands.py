@@ -94,6 +94,9 @@ def network():
     system("ip", "link", "add", "s0", "type", "veth", "peer", "name", "c0", "netns", "client")
     for prefix, dev, ip in [([], "s0", SERVER), (["-n", "client"], "c0", CLIENT)]:
         system("ip", *prefix, "addr", "add", ip + "/24", "dev", dev)
+        # Linux announces itself over IPv6 for the first seconds, and the checks
+        # count bytes
+        system("ip", *prefix, "link", "set", dev, "addrgenmode", "none")
         system("ip", *prefix, "link", "set", dev, "up")
     system("ip", "-n", "client", "link", "set", "lo", "up")
     for prefix, dev in [([], "s0"), (["ip", "netns", "exec", "client"], "c0")]:
@@ -362,6 +365,20 @@ def verify():
         assert client(DORAS, "run", "box", "--", "id", "-un").stdout == b"alice\n"
         assert client(DORAS, "box", 'printf "%s" "$HOME"').stdout == b"/home/alice"
         assert b"MemAvailable" in client(DORAS, "status", "box").stdout
+        # what scripts written for ssh rely on
+        usual = [DORAS, "-o", "BatchMode=yes", "-oConnectTimeout=8", "-o", "ServerAliveInterval 15"]
+        assert client(*usual, "box", "-T", "-o", "StrictHostKeyChecking=accept-new", "printf ok").stdout == b"ok"
+        refused = client(*usual, "-o", "ProxyJump=other", "box", "touch refused", check=False)
+        assert refused.returncode == 255 and b"-o ProxyJump=other has no native form" in refused.stderr and not Path("/home/alice/refused").exists()
+        settings = BASE / "environment"
+        settings.write_text('# comment\nLAB_SETTING="from the host"\n')
+        system("mount", "--bind", settings, "/etc/environment")
+        assert client(DORAS, "run", "--no-share", "box", "--", "printenv", "LAB_SETTING").stdout == b"from the host\n"
+        system("umount", "/etc/environment")
+        closed = client("bash", "-c", f"{DORAS} box 'seq 300000; echo end >finished; exit 3' | head -1; exit ${{PIPESTATUS[0]}}", check=False)
+        assert (closed.returncode, closed.stdout, closed.stderr) == (3, b"1\n", b"")
+        assert Path("/home/alice/finished").read_text() == "end\n"
+        print("ssh options, host settings and a closed local pipe passed")
         for transport in ("quic", "tcp"):
             cmd = [DORAS, "run", "--transport", transport]
             args = [b"", b"literal $HOME", b"*", b"--", b"\xff", b"one\ntwo"]

@@ -494,67 +494,123 @@ chmod 700 "$dir/doras"
     )
 }
 
+#[derive(Default)]
 pub struct Native {
     pub host: String,
     pub command: Vec<OsString>,
     pub tty: Option<bool>,
-    pub stdin: bool,
+    pub no_stdin: bool,
     pub verbose: bool,
+    pub connect_timeout: Option<u64>,
+    pub no_share: bool,
 }
 
-// the familiar flags a paired host can honour without the existing client.
-// anything else is left for check_options to explain
-pub fn native(args: &[OsString]) -> Result<Option<Native>> {
-    let mut args = args.iter().peekable();
-    let (mut tty, mut stdin, mut verbose, mut login) = (None, true, false, None);
-    while let Some(arg) = args.next_if(|arg| arg.as_encoded_bytes().starts_with(b"-")) {
-        let Some(arg) = arg.to_str() else {
-            return Ok(None);
+impl Native {
+    // agents put these on most calls. a native login already does what they ask
+    // for, or has a setting of its own for it
+    fn accepts(&mut self, option: &str) -> bool {
+        let Some((key, value)) = option.trim().split_once(['=', ' ']) else {
+            return false;
         };
-        if arg == "--" {
-            break;
-        }
-        for (i, flag) in arg.char_indices().skip(1) {
-            match flag {
-                't' => tty = Some(true),
-                'T' => tty = Some(false),
-                'n' => stdin = false,
-                'v' => verbose = true,
-                'l' => {
-                    login = match &arg[i + 1..] {
-                        "" => args.next().and_then(|s| s.to_str()),
-                        rest => Some(rest),
-                    };
-                    if login.is_none() {
-                        return Ok(None);
-                    }
-                    break;
-                }
-                _ => return Ok(None),
+        let value = value.trim();
+        match key.trim().to_ascii_lowercase().as_str() {
+            // a command never asks anything
+            "batchmode" => matches!(value, "yes" | "no"),
+            // the pin is checked every time, whatever the value
+            "stricthostkeychecking" => {
+                matches!(value, "yes" | "accept-new" | "ask" | "no" | "off")
             }
+            // these say how ssh looks up its own host key, which plays no part here
+            "userknownhostsfile" | "hostkeyalias" | "updatehostkeys" => true,
+            // the link is always watched
+            "serveraliveinterval" | "serveralivecountmax" => value.parse::<u32>().is_ok(),
+            "connecttimeout" => match value.parse() {
+                Ok(seconds @ 1..) => {
+                    self.connect_timeout.get_or_insert(seconds);
+                    true
+                }
+                _ => false,
+            },
+            "controlpath" if value == "none" => {
+                self.no_share = true;
+                true
+            }
+            _ => false,
         }
     }
-    let Some(target) = args.next().and_then(|s| s.to_str()) else {
-        return Ok(None);
+}
+
+// the familiar options a paired host can honour without the existing client.
+// otherwise returns what stands in the way, for check_options to explain
+pub fn native(args: &[OsString]) -> Result<Result<Native, String>> {
+    let mut args = args.iter().peekable();
+    let mut native = Native::default();
+    let (mut login, mut name) = (None, "");
+    // ssh takes options on either side of the host
+    for after_host in [false, true] {
+        while let Some(arg) =
+            args.next_if(|arg| arg.len() > 1 && arg.as_encoded_bytes().starts_with(b"-"))
+        {
+            let Some(arg) = arg.to_str() else {
+                return Ok(Err("one of these options".into()));
+            };
+            if arg == "--" {
+                break;
+            }
+            for (i, flag) in arg.char_indices().skip(1) {
+                match flag {
+                    't' => native.tty = Some(true),
+                    'T' => native.tty = Some(false),
+                    'n' => native.no_stdin = true,
+                    'v' => native.verbose = true,
+                    'q' => {}
+                    'l' | 'o' => {
+                        let value = match &arg[i + 1..] {
+                            "" => args.next().and_then(|s| s.to_str()),
+                            rest => Some(rest),
+                        };
+                        match value {
+                            Some(user) if flag == 'l' => _ = login.get_or_insert(user),
+                            Some(option) if native.accepts(option) => {}
+                            value => {
+                                return Ok(Err(format!("-{flag} {}", value.unwrap_or_default())));
+                            }
+                        }
+                        break;
+                    }
+                    _ => return Ok(Err(format!("-{flag}"))),
+                }
+            }
+        }
+        if !after_host {
+            let Some(target) = args.next().and_then(|s| s.to_str()) else {
+                return Ok(Err("this host name".into()));
+            };
+            name = match target.split_once('@') {
+                Some((user, name)) => {
+                    login.get_or_insert(user);
+                    name
+                }
+                None => target,
+            };
+        }
+    }
+    native.host = match login {
+        Some(user) => format!("{user}@{name}"),
+        None => name.to_owned(),
     };
-    let host = match login {
-        Some(user) if !target.contains('@') => format!("{user}@{target}"),
-        _ => target.to_owned(),
-    };
-    Ok(Profile::find(&host)?.is_some().then(|| Native {
-        host,
-        command: args.cloned().collect(),
-        tty,
-        stdin,
-        verbose,
-    }))
+    native.command = args.cloned().collect();
+    Ok(match Profile::find(&native.host)? {
+        Some(_) => Ok(native),
+        None => Err("this login".into()),
+    })
 }
 
 // locate the destination without translating any options or reading the
 // legacy config. unknown syntax needs an explicit compatibility call
-pub fn check_options(args: &[OsString]) -> Result<()> {
+pub fn check_options(args: &[OsString], obstacle: &str) -> Result<()> {
     let mut args = args.iter().peekable();
-    let mut subsystem = false;
+    let (mut subsystem, mut login) = (false, None);
     while let Some(arg) = args.peek().and_then(|arg| arg.to_str()) {
         if !arg.starts_with('-') {
             break;
@@ -569,8 +625,12 @@ pub fn check_options(args: &[OsString]) -> Result<()> {
                 's' => subsystem = true,
                 f if "46AaCfgKkMNnqTtVvXxYy".contains(f) => {}
                 f if "BbcDEeFIiJLlmOoPpRSWw".contains(f) => {
-                    if i + 2 == arg.len() {
-                        args.next().context("missing option value")?;
+                    let value = match &arg[i + 2..] {
+                        "" => args.next().context("missing option value")?.to_str(),
+                        rest => Some(rest),
+                    };
+                    if f == 'l' {
+                        login = login.or(value);
                     }
                     break;
                 }
@@ -595,9 +655,13 @@ pub fn check_options(args: &[OsString]) -> Result<()> {
     {
         return Ok(());
     }
+    let target = &match (login, target.contains('@')) {
+        (Some(user), false) => format!("{user}@{target}"),
+        _ => target.to_owned(),
+    };
     ensure!(
         Profile::find(target)?.is_none(),
-        "{target} is paired, and natively takes only -t, -T, -n, -l and -v. Use doras --compat for the existing client"
+        "{target} is paired, and {obstacle} has no native form. Leave it out, or use doras --compat for the existing client"
     );
     Ok(())
 }

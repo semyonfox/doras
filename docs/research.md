@@ -329,6 +329,32 @@ Counted from Claude and Codex transcripts and shell history with `bench/usage_sc
 - Typing mistakes included a web address given to `ssh`, half-typed addresses and wrong digits.
 - Shells covered: zsh, bash and fish. fish had no ssh commands. OpenCode's database was scanned along with Claude and Codex logs and changed the totals very little.
 
+## Past ssh commands replayed
+
+On 31 December 2026 every shell call with an `ssh`, `scp`, `sftp` or `rsync` step in one machine's Claude, Codex and OpenCode transcripts ran again in a throwaway lab, 506 distinct calls. Each ran twice with OpenSSH and once with doras in the place of `ssh`, always from the same starting files. The lab compared standard output, error output, exit code and the files left on both sides. A second pass sent each of the 669 distinct `ssh` runs inside those calls to a login shell that writes down the arguments, stdin, folder, umask, signals and environment it was given.
+
+| | First public build | Now, Bash host | Now, Zsh host |
+| --- | ---: | ---: | ---: |
+| Same output, exit code and files | 247 | 446 | 444 |
+| Refused by doras | 185 | 3 | 3 |
+| Stopped before reaching `ssh` | 26 | 26 | 26 |
+| Differed in some other way | 48 | 31 | 33 |
+| `ssh` runs that arrived differently, of 669 | 224 | 5 | 5 |
+
+Of the 31 on the Bash host, 12 print a load, time or memory figure that had moved on, 8 list processes and so show the client's own name, 4 name the shell by its full path in an error, 4 differ between the two OpenSSH runs as well and 3 print lines from parallel jobs in another order. The five runs that arrived differently are two with `ConnectionAttempts` and one with `-A`, all refused by name, one `ssh -V` and the debug text of one `-v`.
+
+The replay found five faults, all fixed:
+
+- Most agent calls carry `-o BatchMode` or `-o ConnectTimeout`, and a paired host refused them.
+- The host's language and PATH files were ignored, so dates and sorting changed and programs in `/usr/sbin` were missing.
+- `doras box 'work; finish' | head -1` cancelled the command before `finish`. OpenSSH closes only the pipe.
+- A failing `rsync` lost the remote error line in 54 of 150 runs. OpenSSH lost it in 13 of 150 and doras now in none.
+- Options after the host were sent as part of the command, and `ssh box ''` did not open a login shell.
+
+These differences stay. A command killed by a signal returns 128 plus its number instead of 255. Bash names itself `/bin/bash` in errors. `SSH_CONNECTION` and `SSH_CLIENT` are not set, which no past command used, and because of that Bash does not read `~/.bashrc` for a command as it can under sshd. `-A`, `-i`, `-p`, `ConnectionAttempts`, forwards and jump hosts need `--compat`.
+
+The lab had stand-ins for host tools such as Docker and systemctl that print their arguments, and invented contents for files that no longer exist. It shows that commands arrive and return the same way, not that each one still does its job on the real machine. Calls that open a terminal are rare in agent histories and are covered by the terminal tests instead. The other machines counted above were not replayed. The transcripts and the harness stay private.
+
 ## Hit while doing this research
 
 Three real failures from one afternoon of an agent using SSH between one person's own machines:

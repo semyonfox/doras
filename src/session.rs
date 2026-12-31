@@ -18,6 +18,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use futures_util::FutureExt;
 use nix::{
     sys::{
         signal::{Signal, killpg},
@@ -110,8 +111,8 @@ impl Worker {
 
 struct Environment {
     user: User,
-    // set by the host's PAM session, such as the system locale
-    pam: Vec<(OsString, OsString)>,
+    // set by the host's files and then by its PAM session, such as the system locale
+    host: Vec<(OsString, OsString)>,
     // a login shell finds these out by itself, so only commands wait for them
     login: OnceCell<Login>,
 }
@@ -119,6 +120,35 @@ struct Environment {
 struct Login {
     path: OsString,
     scope: bool,
+}
+
+// an ssh login gets these files from sshd's own PAM service. the fallback service
+// that covers doras seldom reads them, and then PATH, dates and sorting differ
+fn host_settings() -> Vec<(OsString, OsString)> {
+    let setting = |line: &str| {
+        let line = line.trim();
+        let (name, value) = line
+            .strip_prefix("export ")
+            .unwrap_or(line)
+            .split_once('=')?;
+        let value = ['"', '\'']
+            .iter()
+            .find_map(|&quote| value.strip_prefix(quote)?.strip_suffix(quote))
+            .unwrap_or(value);
+        let valid = !name.is_empty()
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            && !value.contains('\0');
+        valid.then(|| (name.into(), value.into()))
+    };
+    [
+        "/etc/environment",
+        "/etc/default/locale",
+        "/etc/locale.conf",
+    ]
+    .iter()
+    .filter_map(|file| std::fs::read_to_string(file).ok())
+    .flat_map(|text| text.lines().filter_map(setting).collect::<Vec<_>>())
+    .collect()
 }
 
 // older systemd-run versions can expand variables in literal argv
@@ -185,7 +215,7 @@ impl Environment {
         cmd.env_clear()
             .env("LANG", "C.UTF-8")
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .envs(self.pam.iter().map(|(name, value)| (name, value)))
+            .envs(self.host.iter().map(|(name, value)| (name, value)))
             .env("USER", &self.user.name)
             .env("LOGNAME", &self.user.name)
             .env("HOME", &self.user.dir)
@@ -290,7 +320,7 @@ pub async fn serve(peer: IpAddr, dir: PathBuf, parent: i32, umask: u32) -> Resul
     );
     let environment = Arc::new(Environment {
         user,
-        pam: session.envlist().into(),
+        host: [host_settings(), session.envlist().into()].concat(),
         login: OnceCell::new(),
     });
     let listener = UnixListener::bind(dir.join("jobs"))?;
@@ -319,20 +349,21 @@ pub async fn serve(peer: IpAddr, dir: PathBuf, parent: i32, umask: u32) -> Resul
     Ok(())
 }
 
-enum Credit {
-    Input,
-    Output(u32),
+enum Flow {
+    InputCredit,
+    OutputCredit(u32),
+    Closed { stderr: bool },
 }
 
 async fn feed(
     mut reader: io::ReadHalf<UnixStream>,
     mut stdin: Option<ChildStdin>,
-    credit: tokio::sync::mpsc::Sender<Credit>,
+    flow: tokio::sync::mpsc::Sender<Flow>,
 ) -> Result<()> {
     // always keep reading the control stream, even if the child never reads stdin
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(wire::INPUT_WINDOW);
     let mut tx = stdin.as_ref().map(|_| tx);
-    let output = credit.clone();
+    let output = flow.clone();
     let receive = async {
         loop {
             match wire::receive::<Input>(&mut reader, CHUNK + 16).await? {
@@ -344,7 +375,8 @@ async fn feed(
                 }
                 Input::End => tx = None,
                 Input::Cancel => return Ok(()),
-                Input::OutputCredit(bytes) => output.send(Credit::Output(bytes)).await?,
+                Input::OutputCredit(bytes) => output.send(Flow::OutputCredit(bytes)).await?,
+                Input::Closed { stderr } => output.send(Flow::Closed { stderr }).await?,
             }
         }
     };
@@ -361,7 +393,7 @@ async fn feed(
             }
             count += 1;
             if count == wire::INPUT_WINDOW / 2 {
-                credit.send(Credit::Input).await?;
+                flow.send(Flow::InputCredit).await?;
                 count = 0;
             }
         }
@@ -445,10 +477,10 @@ async fn handle(
     };
     let (reader, mut writer) = io::split(socket);
     let stdin = child.stdin.take();
-    let (credit, credits) = tokio::sync::mpsc::channel(8);
+    let (flow, flows) = tokio::sync::mpsc::channel(8);
     let result = tokio::select! {
-        _ = feed(reader, stdin, credit) => Err(anyhow::anyhow!("cancelled")),
-        result = output(&mut child, &mut writer, unit.is_some(), shell, credits) => result,
+        _ = feed(reader, stdin, flow) => Err(anyhow::anyhow!("cancelled")),
+        result = output(&mut child, &mut writer, unit.is_some(), shell, flows) => result,
     };
     match result {
         Ok(value) => wire::send(&mut writer, &Event::Finished(value)).await?,
@@ -472,19 +504,31 @@ async fn exited(pid: Pid) -> Result<()> {
     Ok(())
 }
 
+async fn read(pipe: &mut Option<impl io::AsyncRead + Unpin>, buf: &mut [u8]) -> io::Result<usize> {
+    match pipe {
+        Some(pipe) => pipe.read(buf).await,
+        None => Ok(0),
+    }
+}
+
+async fn discard(pipe: Option<impl io::AsyncRead + Unpin>) {
+    if let Some(mut pipe) = pipe {
+        let _ = io::copy(&mut pipe, &mut io::sink()).await;
+    }
+}
+
 async fn output(
     child: &mut Child,
     writer: &mut io::WriteHalf<UnixStream>,
     scope: bool,
     shell: bool,
-    mut credits: tokio::sync::mpsc::Receiver<Credit>,
+    mut flows: tokio::sync::mpsc::Receiver<Flow>,
 ) -> Result<Outcome> {
-    let mut stdout = child.stdout.take().context("missing stdout pipe")?;
-    let mut stderr = child.stderr.take().context("missing stderr pipe")?;
+    // none after the end of a stream
+    let (mut stdout, mut stderr) = (child.stdout.take(), child.stderr.take());
     wire::send(writer, &Event::Started { scope }).await?;
     let mut a = vec![0; CHUNK];
     let mut b = vec![0; CHUNK];
-    let (mut out, mut err) = (true, true);
     let pid = i32::try_from(child.id().context("missing child pid")?)?;
     let exit = exited(Pid::from_raw(pid));
     tokio::pin!(exit);
@@ -492,16 +536,18 @@ async fn output(
     let mut budget = wire::INITIAL_OUTPUT;
     let mut quiet = Instant::now();
     loop {
-        if finished && !out && !err {
+        if finished && stdout.is_none() && stderr.is_none() {
             break;
         }
         // keep several frames in flight during startup so a single large pipe
         // read can't turn the initial window into a stop-and-wait protocol
         let chunk = budget.min((budget / 3).clamp(wire::INITIAL_OUTPUT / 3, CHUNK));
         let event = tokio::select! {
-            Some(credit) = credits.recv() => match credit {
-                Credit::Input => Event::InputCredit,
-                Credit::Output(bytes) => {
+            Some(flow) = flows.recv() => match flow {
+                Flow::InputCredit => Event::InputCredit,
+                Flow::Closed { stderr: false } => { stdout = None; continue; }
+                Flow::Closed { stderr: true } => { stderr = None; continue; }
+                Flow::OutputCredit(bytes) => {
                     if budget == 0 {
                         quiet = Instant::now() + Duration::from_millis(200);
                     }
@@ -517,24 +563,33 @@ async fn output(
                 quiet = Instant::now() + Duration::from_millis(200);
                 continue;
             }
-            n = stdout.read(&mut a[..chunk]), if out && chunk > 0 => {
+            n = read(&mut stdout, &mut a[..chunk]), if stdout.is_some() && chunk > 0 => {
                 let n = n?;
-                if n == 0 { out = false; continue; }
+                if n == 0 { stdout = None; continue; }
                 budget -= n;
+                // an error written before this output has to arrive first. rsync
+                // stops its transport as soon as the output says it failed
+                let chunk = chunk.min(budget);
+                if stderr.is_some() && chunk > 0
+                    && let Some(m) = read(&mut stderr, &mut b[..chunk]).now_or_never()
+                {
+                    let m = m?;
+                    if m == 0 { stderr = None; } else {
+                        budget -= m;
+                        wire::send(writer, &Event::Stderr(b[..m].to_vec())).await?;
+                    }
+                }
                 Event::Stdout(a[..n].to_vec())
             }
-            n = stderr.read(&mut b[..chunk]), if err && chunk > 0 => {
+            n = read(&mut stderr, &mut b[..chunk]), if stderr.is_some() && chunk > 0 => {
                 let n = n?;
-                if n == 0 { err = false; continue; }
+                if n == 0 { stderr = None; continue; }
                 budget -= n;
                 Event::Stderr(b[..n].to_vec())
             }
             _ = sleep_until(quiet), if finished && !shell && chunk > 0 => {
                 wire::send(writer, &Event::Notice("a child kept an output pipe open after exit, detached after 200 ms of quiet".into())).await?;
-                tokio::spawn(async move {
-                    let (mut a, mut b) = (io::sink(), io::sink());
-                    let _ = tokio::join!(io::copy(&mut stdout, &mut a), io::copy(&mut stderr, &mut b));
-                });
+                tokio::spawn(async move { tokio::join!(discard(stdout), discard(stderr)) });
                 break;
             }
         };

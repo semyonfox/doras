@@ -162,23 +162,30 @@ impl Options {
             host,
             command,
             tty,
-            stdin,
+            no_stdin,
             verbose,
+            connect_timeout,
+            no_share,
         } = native;
+        let connect_timeout = connect_timeout.unwrap_or(5);
+        let stdin = !no_stdin;
         let mut shell = command.join(std::ffi::OsStr::new(" ")).into_vec();
         let piped = !std::io::IsTerminal::is_terminal(&std::io::stdin());
-        if tty.unwrap_or(command.is_empty() && !piped) {
-            return crate::interactive::Open::shell(host, shell, verbose)
+        // an empty command means a login shell, however it was spelled
+        let login = shell.is_empty();
+        if tty.unwrap_or(login && !piped) {
+            return crate::interactive::Open::shell(host, shell, verbose, connect_timeout)
                 .run()
                 .await;
         }
-        if command.is_empty() {
+        if login {
             // a shell without a terminal reads its script from stdin
             shell = b"exec \"$SHELL\" -l".to_vec();
         }
         let opts = Self {
             host,
-            connect_timeout: 5,
+            connect_timeout,
+            no_share,
             verbose,
             ..Self::default()
         };
@@ -223,7 +230,7 @@ impl Options {
                 };
                 error.context(context)
             })?;
-        let (mut output, grants) = Output::new()?;
+        let (mut output, control) = Output::new()?;
         let info = &channel.info;
         if self.json {
             output.json(json!({"type":"connection", "id":id, "peer":info.peer,
@@ -257,7 +264,7 @@ impl Options {
                 }
                 return result;
             },
-            Err(error) = upload(&mut writer, input, &credit, grants) => {
+            Err(error) = upload(&mut writer, input, &credit, control) => {
                 return Err(error).context("could not forward stdin")
             }
             _ = deadline => (124, "command timed out"),
@@ -376,7 +383,9 @@ impl Options {
 // off the transport thread so it can still handle keepalives and cancellation
 struct Output {
     tx: mpsc::Sender<WriteRequest>,
-    grants: mpsc::Sender<u32>,
+    control: mpsc::Sender<Input>,
+    // stdout and stderr, once their local reader has gone
+    closed: [bool; 2],
     window: usize,
     delivered: usize,
     sample: usize,
@@ -390,7 +399,7 @@ struct WriteRequest {
 }
 
 impl Output {
-    fn new() -> Result<(Self, mpsc::Receiver<u32>)> {
+    fn new() -> Result<(Self, mpsc::Receiver<Input>)> {
         let (tx, mut rx) = mpsc::channel::<WriteRequest>(1);
         let mut stdout = std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
         let mut stderr = std::fs::File::from(std::io::stderr().as_fd().try_clone_to_owned()?);
@@ -404,11 +413,12 @@ impl Output {
                 let _ = request.done.send(file.write_all(&request.bytes));
             }
         })?;
-        let (grants, receiver) = mpsc::channel(8);
+        let (control, receiver) = mpsc::channel(8);
         Ok((
             Self {
                 tx,
-                grants,
+                control,
+                closed: [false; 2],
                 window: wire::INITIAL_OUTPUT,
                 delivered: 0,
                 sample: 0,
@@ -419,6 +429,9 @@ impl Output {
     }
 
     async fn write(&mut self, stderr: bool, bytes: Vec<u8>) -> Result<()> {
+        if self.closed[usize::from(stderr)] {
+            return Ok(());
+        }
         let (done, result) = oneshot::channel();
         self.tx
             .send(WriteRequest {
@@ -428,8 +441,15 @@ impl Output {
             })
             .await
             .map_err(|_| anyhow::anyhow!("output channel closed"))?;
-        result.await??;
-        Ok(())
+        match result.await? {
+            // the command gets the broken pipe and the rest of it still runs
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                self.closed[usize::from(stderr)] = true;
+                let _ = self.control.send(Input::Closed { stderr }).await;
+                Ok(())
+            }
+            result => Ok(result?),
+        }
     }
 
     async fn json(&mut self, value: serde_json::Value) -> Result<()> {
@@ -471,7 +491,7 @@ impl Output {
                 self.last = Instant::now();
             }
             let bytes = u32::try_from(self.delivered + self.window - previous)?;
-            let _ = self.grants.send(bytes).await;
+            let _ = self.control.send(Input::OutputCredit(bytes)).await;
             self.delivered = 0;
         }
         Ok(())
@@ -482,7 +502,7 @@ async fn upload(
     writer: &mut (impl io::AsyncWrite + Unpin),
     input: Option<Box<dyn Read + Send>>,
     credit: &tokio::sync::Semaphore,
-    mut grants: mpsc::Receiver<u32>,
+    mut control: mpsc::Receiver<Input>,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(2);
     let mut sending = input.is_some();
@@ -509,7 +529,7 @@ async fn upload(
     loop {
         let frame = tokio::select! {
             biased;
-            Some(bytes) = grants.recv() => Input::OutputCredit(bytes),
+            Some(frame) = control.recv() => frame,
             chunk = async {
                 let permit = credit.acquire().await?;
                 Ok::<_, anyhow::Error>((permit, rx.recv().await))
