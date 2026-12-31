@@ -16,7 +16,7 @@ use nix::{
         stat::fstat,
         termios::{LocalFlags, tcgetattr},
     },
-    unistd::{geteuid, getpgrp, getpid, getuid, isatty, read, setsid, tcgetpgrp, write},
+    unistd::{geteuid, getpgrp, getpid, getuid, isatty, read, setsid, tcgetpgrp, ttyname, write},
 };
 use tokio::{
     io::unix::AsyncFd,
@@ -188,5 +188,6 @@ pub fn enter(args: Vec<OsString>) -> Result<()> {
         command.arg0(name);
         command
     };
+    command.env("SSH_TTY", ttyname(&stdin)?);
     Err(command.exec()).context("execute terminal program")
 }

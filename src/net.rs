@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use futures_util::{
     FutureExt, StreamExt,
     future::{BoxFuture, Shared},
@@ -451,8 +451,10 @@ async fn dial_tcp(
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum DispatchError {
-    // the request was never sent
+    // the request was never sent, because no doras answered there
     Unreachable(String),
+    // it was never sent for another reason
+    Unsent(String),
     Refused(String),
     Unconfirmed(String),
 }
@@ -461,14 +463,21 @@ impl DispatchError {
     pub fn unconfirmed(e: impl std::fmt::Display) -> Self {
         Self::Unconfirmed(e.to_string())
     }
+
+    pub fn unsent(e: &anyhow::Error) -> Self {
+        e.downcast_ref()
+            .cloned()
+            .unwrap_or_else(|| Self::Unsent(format!("{e:#}")))
+    }
 }
 
 impl std::fmt::Display for DispatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unreachable(message) | Self::Refused(message) | Self::Unconfirmed(message) => {
-                f.write_str(message)
-            }
+            Self::Unreachable(message)
+            | Self::Unsent(message)
+            | Self::Refused(message)
+            | Self::Unconfirmed(message) => f.write_str(message),
         }
     }
 }
@@ -555,18 +564,22 @@ pub async fn connect(profile: &Profile, purpose: Purpose, limit: Duration) -> Re
                     errors.push("connection timed out".into());
                 }
                 let errors = errors.join(", ");
+                let label = profile.label();
                 // TLS alert 120, as each library words it
-                ensure!(
-                    !errors.contains("error 120") && !errors.contains("NoApplicationProtocol"),
-                    "{} runs a doras this one can't talk to. Update the older one, through SSH with doras install {}",
-                    profile.label(),
-                    profile.label()
-                );
-                bail!(
-                    "cannot reach {} (trusted since {}): {errors}",
-                    profile.label(),
+                if errors.contains("error 120") || errors.contains("NoApplicationProtocol") {
+                    return Err(DispatchError::Unreachable(format!(
+                        "{label} runs a doras this one can't talk to. Update the older one, through SSH with doras install {label}"
+                    ))
+                    .into());
+                }
+                let message = format!(
+                    "cannot reach {label} (trusted since {}): {errors}",
                     profile.first_seen
                 );
+                // something else answered in its place. that is no reason to
+                // try another way in
+                ensure!(!errors.contains(tls::CHANGED), message);
+                return Err(DispatchError::Unreachable(message).into());
             }
         }
     };

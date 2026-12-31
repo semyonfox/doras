@@ -225,6 +225,9 @@ pub struct Profile {
     pub tailscale: bool,
     pub identity: Option<PathBuf>,
     pub transport: Transport,
+    /// The installed ssh client may take the calls that doras can't
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallback: bool,
 }
 
 impl Profile {

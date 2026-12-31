@@ -262,7 +262,8 @@ def migration():
                 raise RuntimeError(installed.stderr.decode(errors="replace"))
             assert allowed.stat().st_mtime_ns == before
             assert client(DORAS, "--compat", "alice@box", "id -un").stdout == b"alice\n"
-        print("unknown host and root refused, trusted install and original login passed")
+            print("unknown host and root refused, trusted install and original login passed")
+            fallback()
         old.terminate()
         old.wait(timeout=8)
         sp.run(["systemctl", "--user", "restart", "doras.service"], check=True, **user("alice"))
@@ -290,6 +291,64 @@ def migration():
         manager.wait(timeout=8)
         bus.terminate()
         bus.wait(timeout=8)
+
+
+def fallback():
+    box = "alice@box"
+    service = lambda action: sp.run(["systemctl", "--user", action, "doras.service"], check=True, **user("alice"))
+    tools = Path("/home/client/bin")
+    tools.mkdir()
+    (tools / "ssh").symlink_to(DORAS)
+    linked = ["env", f"PATH={tools}:/usr/bin:/bin"]
+    # a link named ssh takes only what ssh takes, and still finds the real one
+    assert client(*linked, "ssh", box, "id -un").stdout == b"alice\n"
+    assert client(*linked, "ssh", "-V").stderr.startswith(b"OpenSSH")
+
+    refused = client(DORAS, "-A", box, "touch early", check=False)
+    assert refused.returncode == 255 and b"doras fallback alice@box" in refused.stderr
+    (tools / "ssh").unlink()
+    (tools / "ssh").write_text("#!/bin/sh\necho another machine\n")
+    (tools / "ssh").chmod(0o755)
+    elsewhere = client(*linked, DORAS, "fallback", box, check=False)
+    assert elsewhere.returncode == 255 and b"different machine or account" in elsewhere.stderr
+    client(DORAS, "fallback", box)
+    call = client(DORAS, "-A", box, "id -un; cat", data=b"input")
+    assert (call.stdout, call.stderr) == (b"alice\ninput", b"")
+
+    service("stop")
+    call = client(DORAS, box, "echo ran >>once; cat; exit 7", data=b"input", check=False)
+    assert (call.returncode, call.stdout) == (7, b"input") and call.stderr.endswith(b". Using ssh\n"), call
+    assert Path("/home/alice/once").read_text() == "ran\n"
+    terminal = client("/usr/bin/script", "-qec", f"{DORAS} -t {box} tty", "/dev/null")
+    assert b"/dev/pts/" in terminal.stdout
+    assert client(DORAS, "run", box, "--", "touch", "early", check=False).returncode == 255
+    service("start")
+    client(DORAS, "fallback", "--off", box)
+
+    # a host that is still starting. nothing is sent until it answers
+    service("stop")
+    waiting = [DORAS, "-o", "ConnectTimeout=2", "-o", "ConnectionAttempts=30", box, "echo late >>late; cat"]
+    call = sp.Popen(waiting, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, **user("client"))
+    time.sleep(3)
+    assert call.poll() is None
+    service("start")
+    assert call.communicate(b"input", timeout=30) == (b"input", b"") and call.returncode == 0
+    assert Path("/home/alice/late").read_text() == "late\n"
+    client(DORAS, "fallback", box)
+
+    # another identity at the address must not lead to another way in
+    profile = next(Path("/home/client/.config/doras/hosts").iterdir())
+    saved = profile.read_text()
+    for transport in ("auto", "quic", "tcp"):
+        profile.write_text(json.dumps(json.loads(saved) | {"pin": "A" * 43, "transport": transport}))
+        changed = client(DORAS, box, "touch early", check=False)
+        assert changed.returncode == 255 and b"host identity changed" in changed.stderr, changed
+        assert b"Using ssh" not in changed.stderr
+    profile.write_text(saved)
+    client(DORAS, "fallback", "--off", box)
+    assert client(DORAS, "-A", box, "touch early", check=False).returncode == 255
+    assert not Path("/home/alice/early").exists()
+    print("optional ssh fallback ran each command once and never after an identity change")
 
 
 def counters():
@@ -369,7 +428,18 @@ def verify():
         usual = [DORAS, "-o", "BatchMode=yes", "-oConnectTimeout=8", "-o", "ServerAliveInterval 15"]
         assert client(*usual, "box", "-T", "-o", "StrictHostKeyChecking=accept-new", "printf ok").stdout == b"ok"
         refused = client(*usual, "-o", "ProxyJump=other", "box", "touch refused", check=False)
-        assert refused.returncode == 255 and b"-o ProxyJump=other has no native form" in refused.stderr and not Path("/home/alice/refused").exists()
+        assert refused.returncode == 255 and b"-o ProxyJump=other has no native form" in refused.stderr
+        call = client(*usual, "-t", "box", "tty; nope", data=b"", check=False)
+        assert (call.returncode, call.stdout) == (127, b"not a tty\n")
+        assert call.stderr == b"Pseudo-terminal will not be allocated because stdin is not a terminal.\r\nbash: line 1: nope: command not found\n"
+        refused = client(DORAS, "-tt", "box", "touch refused", data=b"", check=False)
+        assert refused.returncode == 255 and b"-tt without a terminal here has no native form" in refused.stderr
+        # how programs notice that they run on another machine
+        where = client(DORAS, "box", "echo $SSH_CONNECTION; echo $SSH_CLIENT").stdout.split()
+        assert where[4:] == [*where[:2], where[3]] and where[2:4] == [SERVER.encode(), b"4822"], where
+        assert client(DORAS, "run", "box", "--", "printenv", "SSH_CLIENT", check=False).returncode == 1
+        terminal = client("/usr/bin/script", "-qec", f"{DORAS} -t box 'test $(tty) = $SSH_TTY && echo named'", "/dev/null")
+        assert b"named" in terminal.stdout
         settings = BASE / "environment"
         settings.write_text('# comment\nLAB_SETTING="from the host"\n')
         system("mount", "--bind", settings, "/etc/environment")
@@ -378,6 +448,7 @@ def verify():
         closed = client("bash", "-c", f"{DORAS} box 'seq 300000; echo end >finished; exit 3' | head -1; exit ${{PIPESTATUS[0]}}", check=False)
         assert (closed.returncode, closed.stdout, closed.stderr) == (3, b"1\n", b"")
         assert Path("/home/alice/finished").read_text() == "end\n"
+        assert not Path("/home/alice/refused").exists()
         print("ssh options, host settings and a closed local pipe passed")
         for transport in ("quic", "tcp"):
             cmd = [DORAS, "run", "--transport", transport]

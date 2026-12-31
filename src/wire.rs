@@ -140,6 +140,18 @@ pub async fn receive<T: DeserializeOwned>(
     Ok(value)
 }
 
+/// Whether these bytes hold the whole next frame, so that receiving it can't wait.
+pub fn complete(buf: &[u8]) -> bool {
+    let mut len = 0;
+    for (i, byte) in buf.iter().take(3).enumerate() {
+        len |= usize::from(byte & 0x7f) << (7 * i);
+        if byte & 0x80 == 0 {
+            return buf.len() > i + len;
+        }
+    }
+    false
+}
+
 pub async fn send<T: Serialize>(io: &mut (impl AsyncWrite + Unpin), value: &T) -> Result<()> {
     let mut buf = postcard::to_extend(value, vec![0; 3])?;
     let len = buf.len() - 3;

@@ -63,6 +63,8 @@ pub fn client(pin: &str) -> Result<ClientConfig> {
     Ok(tls)
 }
 
+pub const CHANGED: &str = "host identity changed";
+
 // a pin comes only from the user's pairing address or an already trusted migration
 #[derive(Debug)]
 struct Pinned(String);
@@ -83,7 +85,7 @@ impl ServerCertVerifier for Pinned {
         let presented = fingerprint(key);
         if !chain.is_empty() || presented != self.0 {
             return Err(Error::General(format!(
-                "host identity changed (trusted {}, received {}). Verify the new pairing address on the host",
+                "{CHANGED} (trusted {}, received {}). Verify the new pairing address on the host",
                 self.0, presented
             )));
         }

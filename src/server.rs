@@ -261,7 +261,7 @@ async fn authenticate(host: &Host, link: &mut Link) -> Result<(Worker, Principal
             bail!("login refused");
         }
     };
-    let worker = match Worker::start(link.peer.ip(), host.umask).await {
+    let worker = match Worker::start(link.peer, host.config.listen, host.umask).await {
         Ok(worker) => worker,
         Err(e) => {
             eprintln!("doras: could not open account session: {e}");

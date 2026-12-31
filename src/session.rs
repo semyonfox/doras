@@ -2,7 +2,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     io::ErrorKind,
-    net::IpAddr,
+    net::SocketAddr,
     os::{
         fd::{AsFd, OwnedFd},
         unix::{
@@ -69,7 +69,7 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub async fn start(peer: IpAddr, umask: u32) -> Result<Self> {
+    pub async fn start(peer: SocketAddr, listen: SocketAddr, umask: u32) -> Result<Self> {
         let dir = TempDir::new_in(config::runtime()?)?;
         let (control, child) = StdSocket::pair()?;
         control.set_nonblocking(true)?;
@@ -77,6 +77,7 @@ impl Worker {
         let mut child = Command::new(config::SELF)
             .arg("__session")
             .arg(peer.to_string())
+            .arg(listen.to_string())
             .arg(dir.path())
             .arg(std::process::id().to_string())
             .arg(umask.to_string())
@@ -113,6 +114,8 @@ struct Environment {
     user: User,
     // set by the host's files and then by its PAM session, such as the system locale
     host: Vec<(OsString, OsString)>,
+    peer: SocketAddr,
+    listen: SocketAddr,
     // a login shell finds these out by itself, so only commands wait for them
     login: OnceCell<Login>,
 }
@@ -220,10 +223,34 @@ impl Environment {
             .env("LOGNAME", &self.user.name)
             .env("HOME", &self.user.dir)
             .env("SHELL", &self.user.shell)
+            // how prompts, editors and login tools notice that they run on
+            // another machine
+            .env(
+                "SSH_CONNECTION",
+                format!(
+                    "{} {} {} {}",
+                    self.peer.ip(),
+                    self.peer.port(),
+                    self.listen.ip(),
+                    self.listen.port()
+                ),
+            )
             .current_dir(&self.user.dir);
         if let Some(dir) = env::var_os("XDG_RUNTIME_DIR") {
             cmd.env("XDG_RUNTIME_DIR", dir);
         }
+    }
+
+    // bash reads ~/.bashrc for a command when it sees this. that belongs to the
+    // ssh form, and exact commands go without it
+    fn as_ssh(&self, cmd: &mut Command) {
+        let client = format!(
+            "{} {} {}",
+            self.peer.ip(),
+            self.peer.port(),
+            self.listen.port()
+        );
+        cmd.env("SSH_CLIENT", client);
     }
 
     async fn command(&self, job: &Run) -> Result<(Command, Option<String>)> {
@@ -240,10 +267,17 @@ impl Environment {
                     args.iter().map(|arg| OsStr::from_bytes(arg)).collect(),
                 )
             }
-            wire::Command::Shell(text) => (
-                self.user.shell.as_os_str(),
-                vec![OsStr::new("-c"), OsStr::from_bytes(text)],
-            ),
+            wire::Command::Shell(text) => {
+                let mut args = vec![OsStr::new("-c"), OsStr::from_bytes(text)];
+                // $0 is the bare name under ssh, and bash starts its errors with
+                // it. fish would take this as an argument of the command
+                args.extend(self.user.shell.file_name().filter(|name| {
+                    ["bash", "dash", "ksh", "sh", "zsh"]
+                        .map(OsStr::new)
+                        .contains(name)
+                }));
+                (self.user.shell.as_os_str(), args)
+            }
             wire::Command::Status => (
                 OsStr::new("/bin/sh"),
                 vec![
@@ -276,6 +310,9 @@ impl Environment {
             Command::new(program)
         };
         self.prepare(&mut cmd);
+        if matches!(job.command, wire::Command::Shell(_)) {
+            self.as_ssh(&mut cmd);
+        }
         cmd.env("PATH", &login.path);
         if let Some(cwd) = &job.cwd {
             let path = Path::new(OsStr::from_bytes(cwd));
@@ -296,7 +333,13 @@ impl Environment {
     }
 }
 
-pub async fn serve(peer: IpAddr, dir: PathBuf, parent: i32, umask: u32) -> Result<()> {
+pub async fn serve(
+    peer: SocketAddr,
+    listen: SocketAddr,
+    dir: PathBuf,
+    parent: i32,
+    umask: u32,
+) -> Result<()> {
     // PAM can still choose a different mask when it opens the session
     nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(umask));
     let control = StdSocket::from(std::io::stdin().as_fd().try_clone_to_owned()?);
@@ -310,7 +353,7 @@ pub async fn serve(peer: IpAddr, dir: PathBuf, parent: i32, umask: u32) -> Resul
         "invalid session owner"
     );
     let mut pam = Pam::new("doras", Some(&user.name), conv_null::Conversation::new())?;
-    pam.set_rhost(Some(&peer.to_string()))?;
+    pam.set_rhost(Some(&peer.ip().to_string()))?;
     pam.acct_mgmt(Flag::SILENT)?;
     ensure!(pam.user()? == user.name, "PAM changed the account");
     let session = pam.open_session(Flag::SILENT)?;
@@ -321,6 +364,8 @@ pub async fn serve(peer: IpAddr, dir: PathBuf, parent: i32, umask: u32) -> Resul
     let environment = Arc::new(Environment {
         user,
         host: [host_settings(), session.envlist().into()].concat(),
+        peer,
+        listen,
         login: OnceCell::new(),
     });
     let listener = UnixListener::bind(dir.join("jobs"))?;
@@ -433,6 +478,7 @@ async fn handle(
         Task::Start(id, launch) => {
             let mut cmd = Command::new(config::SELF);
             env.prepare(&mut cmd);
+            env.as_ssh(&mut cmd);
             if !launch.args.is_empty() {
                 match env.login().await {
                     Ok(login) => cmd.env("PATH", &login.path),
@@ -543,6 +589,7 @@ async fn output(
         // read can't turn the initial window into a stop-and-wait protocol
         let chunk = budget.min((budget / 3).clamp(wire::INITIAL_OUTPUT / 3, CHUNK));
         let event = tokio::select! {
+            biased;
             Some(flow) = flows.recv() => match flow {
                 Flow::InputCredit => Event::InputCredit,
                 Flow::Closed { stderr: false } => { stdout = None; continue; }
@@ -567,19 +614,20 @@ async fn output(
                 let n = n?;
                 if n == 0 { stdout = None; continue; }
                 budget -= n;
-                // an error written before this output has to arrive first. rsync
-                // stops its transport as soon as the output says it failed
+                // when both have something, output goes first as it does in sshd,
+                // and the error right behind it
                 let chunk = chunk.min(budget);
+                let output = Event::Stdout(a[..n].to_vec());
                 if stderr.is_some() && chunk > 0
-                    && let Some(m) = read(&mut stderr, &mut b[..chunk]).now_or_never()
+                    && let Some(m) = read(&mut stderr, &mut b[..chunk]).now_or_never().transpose()?
+                    && m > 0
                 {
-                    let m = m?;
-                    if m == 0 { stderr = None; } else {
-                        budget -= m;
-                        wire::send(writer, &Event::Stderr(b[..m].to_vec())).await?;
-                    }
+                    budget -= m;
+                    wire::send(writer, &output).await?;
+                    Event::Stderr(b[..m].to_vec())
+                } else {
+                    output
                 }
-                Event::Stdout(a[..n].to_vec())
             }
             n = read(&mut stderr, &mut b[..chunk]), if stderr.is_some() && chunk > 0 => {
                 let n = n?;

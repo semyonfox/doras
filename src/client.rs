@@ -9,6 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::Args;
+use nix::sys::stat::fstat;
 use serde_json::json;
 use tokio::{
     io::{self, AsyncWriteExt},
@@ -166,19 +167,17 @@ impl Options {
             verbose,
             connect_timeout,
             no_share,
+            ..
         } = native;
         let connect_timeout = connect_timeout.unwrap_or(5);
         let stdin = !no_stdin;
         let mut shell = command.join(std::ffi::OsStr::new(" ")).into_vec();
-        let piped = !std::io::IsTerminal::is_terminal(&std::io::stdin());
-        // an empty command means a login shell, however it was spelled
-        let login = shell.is_empty();
-        if tty.unwrap_or(login && !piped) {
+        if tty {
             return crate::interactive::Open::shell(host, shell, verbose, connect_timeout)
                 .run()
                 .await;
         }
-        if login {
+        if shell.is_empty() {
             // a shell without a terminal reads its script from stdin
             shell = b"exec \"$SHELL\" -l".to_vec();
         }
@@ -226,7 +225,9 @@ impl Options {
                 let context = match error.downcast_ref::<DispatchError>() {
                     Some(DispatchError::Refused(_)) => Failure::Login(id.clone()),
                     Some(DispatchError::Unconfirmed(_)) => Failure::unknown(&id, &self.host),
-                    Some(DispatchError::Unreachable(_)) | None => Failure::Connect(id.clone()),
+                    Some(DispatchError::Unreachable(_) | DispatchError::Unsent(_)) | None => {
+                        Failure::Connect(id.clone())
+                    }
                 };
                 error.context(context)
             })?;
@@ -247,7 +248,8 @@ impl Options {
                 .await?;
         }
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let (mut reader, mut writer) = io::split(channel.stream);
+        let (reader, mut writer) = io::split(channel.stream);
+        let mut reader = io::BufReader::with_capacity(2 * CHUNK, reader);
         let credit = tokio::sync::Semaphore::new(wire::INPUT_WINDOW);
         let deadline = async {
             if let Some(s) = seconds {
@@ -296,7 +298,7 @@ impl Options {
 
     async fn output(
         &self,
-        reader: &mut (impl io::AsyncRead + Unpin),
+        reader: &mut io::BufReader<impl io::AsyncRead + Unpin>,
         id: &str,
         query: bool,
         credit: &tokio::sync::Semaphore,
@@ -305,16 +307,19 @@ impl Options {
         // the first event confirms that a reused route still reaches the host.
         // after that a command is allowed to be silent for as long as it needs
         let mut first = true;
+        let mut next = None;
         loop {
-            let receive = wire::receive(reader, CHUNK + 4096);
-            let event: Event = if first {
-                first = false;
-                timeout(Duration::from_secs(self.connect_timeout), receive)
-                    .await
-                    .context("timed out waiting for the host to acknowledge the request")
-                    .and_then(|result| result)
-            } else {
-                receive.await
+            let event: Event = match next.take() {
+                Some(event) => Ok(event),
+                None if first => {
+                    first = false;
+                    let limit = Duration::from_secs(self.connect_timeout);
+                    timeout(limit, wire::receive(reader, CHUNK + 4096))
+                        .await
+                        .context("timed out waiting for the host to acknowledge the request")
+                        .and_then(|result| result)
+                }
+                None => wire::receive(reader, CHUNK + 4096).await,
             }
             .with_context(|| Failure::unknown(id, &self.host))?;
             match event {
@@ -340,7 +345,19 @@ impl Options {
                         output.note(format!("cancellation uses a {method}")).await?;
                     }
                 }
-                Event::Stdout(data) => output.bytes(self.json, id, "stdout", data).await?,
+                Event::Stdout(data) => {
+                    // rsync stops its transport as soon as this output says that
+                    // something failed, and then it would never print the reason
+                    if !self.json && output.apart && wire::complete(reader.buffer()) {
+                        match wire::receive(reader, CHUNK + 4096).await? {
+                            Event::Stderr(error) => {
+                                output.bytes(false, id, "stderr", error).await?;
+                            }
+                            event => next = Some(event),
+                        }
+                    }
+                    output.bytes(self.json, id, "stdout", data).await?;
+                }
                 Event::Stderr(data) => output.bytes(self.json, id, "stderr", data).await?,
                 Event::Notice(message) => {
                     if self.json {
@@ -384,6 +401,8 @@ impl Options {
 struct Output {
     tx: mpsc::Sender<WriteRequest>,
     control: mpsc::Sender<Input>,
+    // stdout and stderr go to different places, so nobody sees their order
+    apart: bool,
     // stdout and stderr, once their local reader has gone
     closed: [bool; 2],
     window: usize,
@@ -413,11 +432,13 @@ impl Output {
                 let _ = request.done.send(file.write_all(&request.bytes));
             }
         })?;
+        let [a, b] = [fstat(std::io::stdout())?, fstat(std::io::stderr())?];
         let (control, receiver) = mpsc::channel(8);
         Ok((
             Self {
                 tx,
                 control,
+                apart: (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino),
                 closed: [false; 2],
                 window: wire::INITIAL_OUTPUT,
                 delivered: 0,

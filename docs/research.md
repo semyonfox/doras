@@ -331,29 +331,48 @@ Counted from Claude and Codex transcripts and shell history with `bench/usage_sc
 
 ## Past ssh commands replayed
 
-On 31 December 2026 every shell call with an `ssh`, `scp`, `sftp` or `rsync` step in one machine's Claude, Codex and OpenCode transcripts ran again in a throwaway lab, 506 distinct calls. Each ran twice with OpenSSH and once with doras in the place of `ssh`, always from the same starting files. The lab compared standard output, error output, exit code and the files left on both sides. A second pass sent each of the 669 distinct `ssh` runs inside those calls to a login shell that writes down the arguments, stdin, folder, umask, signals and environment it was given.
+On 31 December 2026, past shell calls with an `ssh`, `scp`, `sftp` or `rsync` step were taken from the Claude, Codex and OpenCode transcripts of five machines and run again in a throwaway lab. Each ran twice with OpenSSH and once with doras in the place of `ssh`, always from the same starting files. The lab compared standard output, error output, exit code and the files left on both sides. A second pass sent each distinct `ssh` run inside those calls to a login shell that writes down the arguments, stdin, folder, umask, signals and environment it was given.
 
-| | First public build | Now, Bash host | Now, Zsh host |
-| --- | ---: | ---: | ---: |
-| Same output, exit code and files | 247 | 446 | 444 |
-| Refused by doras | 185 | 3 | 3 |
-| Stopped before reaching `ssh` | 26 | 26 | 26 |
-| Differed in some other way | 48 | 31 | 33 |
-| `ssh` runs that arrived differently, of 669 | 224 | 5 | 5 |
+The first machine has 527 distinct calls and ran against a Bash host and a Zsh one. The laptop, desktop and NAS add 2,467. The server has about 41,000 more, so it is a sample of 2,866: all 866 calls with an unusual option and 2,000 random others. That sample holds far more refusals than its history does.
 
-Of the 31 on the Bash host, 12 print a load, time or memory figure that had moved on, 8 list processes and so show the client's own name, 4 name the shell by its full path in an error, 4 differ between the two OpenSSH runs as well and 3 print lines from parallel jobs in another order. The five runs that arrived differently are two with `ConnectionAttempts` and one with `-A`, all refused by name, one `ssh -V` and the debug text of one `-v`.
+| | First machine, Bash host | First machine, Zsh host | Laptop, desktop, NAS | Server sample |
+| --- | ---: | ---: | ---: | ---: |
+| Same output, exit code and files | 460 | 466 | 2,253 | 2,016 |
+| Refused by name | 1 | 1 | 20 | 436 |
+| Stopped before reaching `ssh` | 31 | 31 | 103 | 255 |
+| Differed in some other way | 35 | 29 | 91 | 159 |
+| Distinct `ssh` runs | 689 | 689 | 2,568 | 2,973 |
+| Of those, refused | 1 | 1 | 13 | 167 |
+| Of those, arrived differently | 2 | 2 | 1 | 53 |
 
-The replay found five faults, all fixed:
+With the first public build, 247 of the 506 calls collected from the first machine by then came out the same and 185 were refused.
 
-- Most agent calls carry `-o BatchMode` or `-o ConnectTimeout`, and a paired host refused them.
+The calls that differed in some other way fall into a few groups. Most print a clock, load or memory figure that had moved on, list processes and so show the client's own name, or differ between the two OpenSSH runs as well. The other 85 were read one by one. They are `ssh -V`, debug text from `-v`, parallel jobs in another order, refusals that went to a log file, the differences listed below and faults of the lab. Fourteen are Windows calls with `--%`, which neither program accepts. The lab's OpenSSH login also lacked the `XDG_RUNTIME_DIR` that systemd gives a real one, which changed what tmux and D-Bus programs did. The runs that arrived differently are the same `-V`, `-v` and `--%` calls, port forwards that found their port still taken by the OpenSSH run before, and scripts piped into a login shell, which see `$0` as `/bin/bash` and not `-bash`.
+
+The last two columns come from the builds just before the session variables listed below were added. After that, 600 random calls from those columns ran again, with 476 the same and no new kind of difference.
+
+All 436 refused calls of the server sample ran again with `doras fallback` on. None was refused, 412 came out the same and the other 24 differ in the ways above.
+
+The replay found these faults, all fixed:
+
+- Most agent calls carry `-o BatchMode` or `-o ConnectTimeout`, and a paired host refused them. Later rounds added the harmless values of `LogLevel`, `Compression`, `ForwardAgent` and others, and `ConnectionAttempts`, which agents use to wait for a machine to start.
+- `-t` without a terminal was refused. It now gives the notice that OpenSSH gives and uses pipes.
 - The host's language and PATH files were ignored, so dates and sorting changed and programs in `/usr/sbin` were missing.
-- `doras box 'work; finish' | head -1` cancelled the command before `finish`. OpenSSH closes only the pipe.
+- `doras box 'work; finish' | head -1` cancelled the command before `finish`.
 - A failing `rsync` lost the remote error line in 54 of 150 runs. OpenSSH lost it in 13 of 150 and doras now in none.
+- The first fix for that put errors above earlier output under `2>&1`. Of 40 runs, 35 now keep the order they were written in, against 38 with OpenSSH.
+- Bash started its error lines with `/bin/bash` in place of `bash`.
+- `SSH_CONNECTION`, `SSH_CLIENT` and `SSH_TTY` were missing. One past script checks for them, and so do many shell prompts and editors. Without `SSH_CLIENT`, Bash also skipped `~/.bashrc` for commands. No replayed call showed that, so a separate check compares it with OpenSSH.
 - Options after the host were sent as part of the command, and `ssh box ''` did not open a login shell.
+- With a link named `ssh`, looking for the real client found the link again.
 
-These differences stay. A command killed by a signal returns 128 plus its number instead of 255. Bash names itself `/bin/bash` in errors. `SSH_CONNECTION` and `SSH_CLIENT` are not set, which no past command used, and because of that Bash does not read `~/.bashrc` for a command as it can under sshd. `-A`, `-i`, `-p`, `ConnectionAttempts`, forwards and jump hosts need `--compat`.
+These differences stay:
 
-The lab had stand-ins for host tools such as Docker and systemctl that print their arguments, and invented contents for files that no longer exist. It shows that commands arrive and return the same way, not that each one still does its job on the real machine. Calls that open a terminal are rare in agent histories and are covered by the terminal tests instead. The other machines counted above were not replayed. The transcripts and the harness stay private.
+- A command killed by a signal returns 128 plus its number instead of 255. The usual case is `pkill -f` matching its own shell.
+- When a local program stops reading, as in `ssh box 'work' | head -1`, OpenSSH loses the rest of the error output and returns 255. doras still prints the errors and returns the real exit code.
+- `-tt` without a terminal, `-A`, `-i`, `-p`, `HostName`, forwards and jump hosts need `doras fallback` or `--compat`.
+
+The lab had stand-ins for host tools such as Docker and systemctl that print their arguments, and invented contents for files that no longer exist. It shows that commands arrive and return the same way, not that each one still does its job on the real machine. Calls that open a terminal are rare in agent histories and are covered by the terminal tests instead. The transcripts and the harness stay private.
 
 ## Hit while doing this research
 

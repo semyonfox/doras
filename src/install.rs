@@ -21,7 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::{
     auth,
     config::{self, Profile, Server, Transport, config, read_private, save},
-    net, server, tls,
+    net, server, tls, tty,
 };
 
 #[derive(Args)]
@@ -133,12 +133,14 @@ async fn pair_with(opts: Pair, code: Option<String>) -> Result<()> {
         tailscale: opts.tailscale,
         identity: opts.identity.map(std::path::absolute).transpose()?,
         transport: opts.transport,
+        fallback: false,
     };
     profile.validate()?;
     let old = Profile::find(&profile.label())?;
     if let Some(old) = &old {
         if old.pin == profile.pin {
             profile.first_seen = old.first_seen;
+            profile.fallback = old.fallback;
         } else {
             ensure!(
                 opts.replace,
@@ -425,7 +427,7 @@ chmod 700 "$dir/doras"
 "$dir/doras" install --bootstrap{extra}"#
     );
     eprintln!("using the existing trusted login once to install doras for {target}");
-    let mut command = tokio::process::Command::new("ssh");
+    let mut command = tokio::process::Command::new(ssh()?);
     command.args([
         "-T",
         "-C",
@@ -491,18 +493,26 @@ chmod 700 "$dir/doras"
     .await
     .context(
         "installed on the host, but native pairing failed. Run doras invite there to try again",
-    )
+    )?;
+    eprintln!(
+        "doras fallback {target} also lets it use ssh for port forwards and the like, or when doras is down"
+    );
+    Ok(())
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Native {
     pub host: String,
     pub command: Vec<OsString>,
-    pub tty: Option<bool>,
+    pub tty: bool,
     pub no_stdin: bool,
     pub verbose: bool,
+    quiet: bool,
     pub connect_timeout: Option<u64>,
+    pub attempts: Option<u32>,
     pub no_share: bool,
+    /// The account to use over ssh if no doras answers
+    pub fallback: Option<String>,
 }
 
 impl Native {
@@ -513,9 +523,31 @@ impl Native {
             return false;
         };
         let value = value.trim();
+        let no = value == "no";
         match key.trim().to_ascii_lowercase().as_str() {
             // a command never asks anything
-            "batchmode" => matches!(value, "yes" | "no"),
+            "batchmode" => value == "yes" || no,
+            "numberofpasswordprompts" => value.parse::<u32>().is_ok(),
+            "passwordauthentication" | "kbdinteractiveauthentication" => no,
+            // nothing is forwarded and no server is asked twice
+            "forwardagent" | "forwardx11" | "controlmaster" => no,
+            "clearallforwardings" => value == "yes",
+            "connectionattempts" => match value.parse() {
+                Ok(count @ 1..) => {
+                    self.attempts.get_or_insert(count);
+                    true
+                }
+                _ => false,
+            },
+            "loglevel" => match value.to_ascii_lowercase().as_str() {
+                "quiet" | "fatal" | "error" => {
+                    self.quiet = true;
+                    true
+                }
+                level => level == "info",
+            },
+            // it asks for speed, and a command's output is sent as it is
+            "compression" => value == "yes" || no,
             // the pin is checked every time, whatever the value
             "stricthostkeychecking" => {
                 matches!(value, "yes" | "accept-new" | "ask" | "no" | "off")
@@ -540,53 +572,68 @@ impl Native {
     }
 }
 
-// the familiar options a paired host can honour without the existing client.
-// otherwise returns what stands in the way, for check_options to explain
-pub fn native(args: &[OsString]) -> Result<Result<Native, String>> {
+pub enum Plan {
+    Native(Native),
+    /// Hand the call to the ssh client. The account is set where a pairing allowed that
+    Ssh(Option<String>),
+}
+
+// options are only located, never translated. what a paired host can't do goes
+// to the ssh client unchanged if the user allowed it once, or fails by name
+pub fn plan(args: &[OsString]) -> Result<Plan> {
     let mut args = args.iter().peekable();
     let mut native = Native::default();
     let (mut login, mut name) = (None, "");
+    let (mut obstacle, mut subsystem) = (None, false);
+    // how often -t was given, as ssh counts it
+    let mut tty: Option<u8> = None;
     // ssh takes options on either side of the host
     for after_host in [false, true] {
         while let Some(arg) =
             args.next_if(|arg| arg.len() > 1 && arg.as_encoded_bytes().starts_with(b"-"))
         {
-            let Some(arg) = arg.to_str() else {
-                return Ok(Err("one of these options".into()));
-            };
+            let arg = arg.to_str().context("unreadable option")?;
             if arg == "--" {
                 break;
             }
             for (i, flag) in arg.char_indices().skip(1) {
                 match flag {
-                    't' => native.tty = Some(true),
-                    'T' => native.tty = Some(false),
+                    // questions for the ssh client itself
+                    'G' | 'Q' | 'V' => return Ok(Plan::Ssh(None)),
+                    't' => tty = Some(tty.unwrap_or(0).saturating_add(1)),
+                    'T' => tty = Some(0),
                     'n' => native.no_stdin = true,
                     'v' => native.verbose = true,
-                    'q' => {}
-                    'l' | 'o' => {
+                    'q' => native.quiet = true,
+                    // nothing is forwarded as it is, and -C only asks for speed
+                    'a' | 'x' | 'C' => {}
+                    f if "46AfgKkMNsXYy".contains(f) => {
+                        subsystem |= f == 's';
+                        obstacle.get_or_insert(format!("-{f}"));
+                    }
+                    f if "BbcDEeFIiJLlmOoPpRSWw".contains(f) => {
                         let value = match &arg[i + 1..] {
                             "" => args.next().and_then(|s| s.to_str()),
                             rest => Some(rest),
-                        };
-                        match value {
-                            Some(user) if flag == 'l' => _ = login.get_or_insert(user),
-                            Some(option) if native.accepts(option) => {}
-                            value => {
-                                return Ok(Err(format!("-{flag} {}", value.unwrap_or_default())));
-                            }
+                        }
+                        .with_context(|| format!("-{f} needs a value"))?;
+                        if f == 'l' {
+                            login.get_or_insert(value);
+                        } else if f != 'o' || !native.accepts(value) {
+                            obstacle.get_or_insert(format!("-{f} {value}"));
                         }
                         break;
                     }
-                    _ => return Ok(Err(format!("-{flag}"))),
+                    f => bail!("unknown option -{f}"),
                 }
             }
         }
         if !after_host {
-            let Some(target) = args.next().and_then(|s| s.to_str()) else {
-                return Ok(Err("this host name".into()));
-            };
-            name = match target.split_once('@') {
+            let target = args
+                .next()
+                .and_then(|s| s.to_str())
+                .context("expected a host")?;
+            name = match target.rsplit_once('@') {
                 Some((user, name)) => {
                     login.get_or_insert(user);
                     name
@@ -600,74 +647,141 @@ pub fn native(args: &[OsString]) -> Result<Result<Native, String>> {
         None => name.to_owned(),
     };
     native.command = args.cloned().collect();
-    Ok(match Profile::find(&native.host)? {
-        Some(_) => Ok(native),
-        None => Err("this login".into()),
-    })
-}
-
-// locate the destination without translating any options or reading the
-// legacy config. unknown syntax needs an explicit compatibility call
-pub fn check_options(args: &[OsString], obstacle: &str) -> Result<()> {
-    let mut args = args.iter().peekable();
-    let (mut subsystem, mut login) = (false, None);
-    while let Some(arg) = args.peek().and_then(|arg| arg.to_str()) {
-        if !arg.starts_with('-') {
-            break;
+    // a pairing can't have a name like that, but ssh also takes ssh://box
+    let paired = match config::destination(&native.host) {
+        Ok(_) => Profile::find(&native.host)?,
+        Err(_) => None,
+    };
+    let Some(profile) = paired else {
+        return Ok(Plan::Ssh(None));
+    };
+    let account = profile.fallback.then_some(profile.user);
+    // an empty command means a login shell, however it was spelled
+    let login = native.command.iter().all(|word| word.is_empty()) && native.command.len() < 2;
+    native.tty = tty.map_or(login, |count| count > 0);
+    if native.tty && (native.no_stdin || !std::io::stdin().is_terminal()) {
+        if tty.is_some_and(|count| count > 1) {
+            obstacle.get_or_insert("-tt without a terminal here".into());
         }
-        args.next();
-        if arg == "--" {
-            break;
+        native.tty = false;
+        if obstacle.is_none() && !native.quiet {
+            // word for word, for scripts that look for it
+            eprint!("Pseudo-terminal will not be allocated because stdin is not a terminal.\r\n");
         }
-        for (i, flag) in arg[1..].char_indices() {
-            match flag {
-                'G' | 'Q' => return Ok(()),
-                's' => subsystem = true,
-                f if "46AaCfgKkMNnqTtVvXxYy".contains(f) => {}
-                f if "BbcDEeFIiJLlmOoPpRSWw".contains(f) => {
-                    let value = match &arg[i + 2..] {
-                        "" => args.next().context("missing option value")?.to_str(),
-                        rest => Some(rest),
-                    };
-                    if f == 'l' {
-                        login = login.or(value);
-                    }
-                    break;
-                }
-                _ => bail!("unknown option, use doras --compat for the existing client"),
-            }
-        }
+    } else if native.tty && tty::check().is_err() {
+        obstacle.get_or_insert("a terminal with its output sent elsewhere".into());
     }
-    let target = args
-        .next()
-        .and_then(|s| s.to_str())
-        .context("expected a host")?;
-    let command = args
-        .find(|s| *s != "--")
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-    let program = command.split_ascii_whitespace().next();
-    if (subsystem && program == Some("sftp"))
-        || matches!(
-            program,
-            Some("git-upload-pack" | "git-receive-pack" | "git-upload-archive" | "scp")
-        )
-    {
-        return Ok(());
-    }
-    let target = &match (login, target.contains('@')) {
-        (Some(user), false) => format!("{user}@{target}"),
-        _ => target.to_owned(),
+    let Some(obstacle) = obstacle else {
+        native.fallback = account;
+        return Ok(Plan::Native(native));
+    };
+    let program = native.command.first().and_then(|s| s.to_str());
+    let legacy = match program.and_then(|s| s.split_ascii_whitespace().next()) {
+        Some("git-upload-pack" | "git-receive-pack" | "git-upload-archive" | "scp") => true,
+        Some("sftp") => subsystem,
+        _ => false,
     };
     ensure!(
-        Profile::find(target)?.is_none(),
-        "{target} is paired, and {obstacle} has no native form. Leave it out, or use doras --compat for the existing client"
+        legacy || account.is_some(),
+        "{0} is paired, and {obstacle} has no native form. Leave it out, use doras --compat for this call, \
+         or run doras fallback {0} once to let such calls use ssh",
+        native.host
     );
-    Ok(())
+    Ok(Plan::Ssh(account))
 }
 
-pub fn compatible(args: &[OsString]) -> Result<()> {
-    eprintln!("doras: using the existing SSH client for compatibility");
-    let err = Command::new("ssh").args(args).exec();
-    Err(err).context("compatibility client unavailable, use doras install on the target")
+// a link named ssh may lead back to this program, so look past it
+fn ssh() -> Result<PathBuf> {
+    let own = fs::metadata(config::SELF)?;
+    env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("ssh"))
+        .find(|path| {
+            fs::metadata(path).is_ok_and(|file| {
+                file.is_file()
+                    && file.mode() & 0o111 != 0
+                    && (file.dev(), file.ino()) != (own.dev(), own.ino())
+            })
+        })
+        .context("no ssh client is installed here")
+}
+
+/// Becomes the ssh client, with the arguments as they came.
+pub fn compatible(args: &[OsString], account: Option<String>) -> Result<i32> {
+    let mut command = Command::new(ssh()?);
+    if let Some(user) = account {
+        // ssh keeps the first value it sees. the pairing chose this account, and
+        // a pinned host must not become one that anybody can answer for
+        command.args(["-o", "StrictHostKeyChecking=yes", "-l", &user]);
+    }
+    Err(command.args(args).exec()).context("could not start ssh")
+}
+
+#[derive(Args)]
+pub struct Fallback {
+    /// Paired names, optionally qualified as user@host
+    #[arg(required = true)]
+    hosts: Vec<String>,
+    /// Keep these hosts to doras alone again
+    #[arg(long)]
+    off: bool,
+}
+
+impl Fallback {
+    pub fn run(self) -> Result<()> {
+        for host in &self.hosts {
+            let mut profile = Profile::require(host)?;
+            let label = profile.label();
+            if !self.off {
+                same_place(&profile)?;
+            }
+            profile.fallback = !self.off;
+            profile.save(true)?;
+            println!(
+                "{label} {}",
+                if self.off {
+                    "uses doras only"
+                } else {
+                    "uses ssh for what doras can't do, and when no doras answers there"
+                }
+            );
+        }
+        Ok(())
+    }
+}
+
+// the ssh config decides where a name leads. it has to be the same account on
+// the same running machine as the pairing
+fn same_place(profile: &Profile) -> Result<()> {
+    const PLACE: &str = "cat /etc/machine-id /proc/sys/kernel/random/boot_id; id -u";
+    let (label, name) = (profile.label(), profile.name.as_str());
+    let ask = |command: &mut Command| {
+        let out = command
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
+            .output()?;
+        Ok::<_, std::io::Error>(out.status.success().then_some(out.stdout))
+    };
+    let native =
+        ask(Command::new(config::SELF).args(["run", &label, "--", "/bin/sh", "-c", PLACE]))?
+            .filter(|place| !place.is_empty())
+            .with_context(|| {
+                format!("{label} has to answer over doras first, to compare the two")
+            })?;
+    let old = ask(Command::new(ssh()?)
+        .args([
+            "-T",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ConnectTimeout=10",
+        ])
+        .args(["-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no"])
+        .args(["-l", &profile.user, "--", name, PLACE]))?
+    .with_context(|| format!("ssh {label} has to work here first"))?;
+    // a login file there may print something of its own before this
+    ensure!(
+        old.ends_with(&native),
+        "ssh {label} leads to a different machine or account than the pairing. Check {name} in your ssh config"
+    );
+    Ok(())
 }

@@ -146,8 +146,7 @@ async fn start(profile: &Profile, limit: Duration, path: &Path) -> Result<(UnixS
         .context("missing connection result pipe")?;
     let bytes = BufReader::new(reader).read_line(&mut line).await?;
     ensure!(bytes != 0, "connection helper stopped unexpectedly");
-    let started: Result<(), String> = serde_json::from_str(&line)?;
-    started.map_err(anyhow::Error::msg)?;
+    serde_json::from_str::<Result<(), DispatchError>>(&line)??;
     Ok((
         socket(path)
             .await?
@@ -264,7 +263,7 @@ async fn setup() -> Result<(Profile, Duration, net::Client, UnixListener, PathBu
 
 pub async fn serve() -> Result<()> {
     let setup = setup().await;
-    let message = setup.as_ref().map(|_| ()).map_err(|e| format!("{e:#}"));
+    let message = setup.as_ref().map(|_| ()).map_err(DispatchError::unsent);
     writeln!(std::io::stdout(), "{}", serde_json::to_string(&message)?)?;
     let (profile, limit, link, listener, path) = setup?;
     let mut info = Arc::new(Info::new(&profile, &link.link));
@@ -295,7 +294,7 @@ pub async fn serve() -> Result<()> {
                             link = Arc::new(new);
                         }
                         Err(e) => {
-                            let e = DispatchError::Unreachable(format!("{e:#}"));
+                            let e = DispatchError::unsent(&e);
                             let _ = wire::send(&mut local, &Err::<Info, _>(e)).await;
                             break;
                         }

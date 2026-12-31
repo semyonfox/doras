@@ -13,6 +13,7 @@ doras run --cwd src box -- cargo test
 doras box 'printf "%s\n" "$HOME"'
 doras status alice@box
 doras update box
+doras fallback box
 ```
 
 **Experimental and unaudited.** Use disposable accounts on an isolated network. The native service accepts loopback, private and tailnet addresses only. An address alone does not authenticate a peer. Do not expose this build to the internet or use it as your only route into a machine.
@@ -104,11 +105,31 @@ doras run bob@box -- id -un
 
 For manual pairing, use `--name box` for both accounts. Once you have two pairings, a bare `box` asks you to specify the account.
 
-Unpaired plain destinations use the compatibility client with a notice on stderr. A failed native login never triggers a fallback. `doras run` always requires a pairing. Git probes, Git transport commands with legacy flags, SCP and SFTP subsystem requests can use the adapter. On a paired machine, use `--compat` for options that doras refuses.
+## Use it in place of ssh
+
+`doras` takes the arguments that `ssh` takes. A host you haven't paired goes to the installed OpenSSH client with everything unchanged, so one command reaches every machine. Scripts see exactly what `ssh` prints. In a terminal a short line says that the call went to ssh.
+
+Tools that call `ssh` themselves, such as Git, rsync and scp, can use doras through a link that comes first in your PATH. The link never treats a host as a doras subcommand, and it still finds the real client.
+
+```sh
+ln -s "$(command -v doras)" ~/.local/bin/ssh
+```
+
+On a paired host, doras refuses the options it has no version of, such as port forwards, `-A`, `-i` and `-tt` without a local terminal, and names the one in the way. Use `doras --compat` for a single call, or let the host use ssh from then on:
+
+```sh
+doras fallback box
+doras -L 8080:localhost:80 box
+doras fallback --off box
+```
+
+That also covers the times when no doras answers on the host, for example after its service has stopped. The first line on stderr then says why, and the command goes to the OpenSSH server. `doras fallback` first logs in both ways and checks that they reach the same account on the same machine, so `ssh box` has to work too.
+
+The fallback never repeats a command that may have been sent. It isn't used when the host refuses your login or shows a different identity. ssh checks its own host key strictly on these calls, even with `-o StrictHostKeyChecking=no`. `doras run` always needs a pairing and never falls back.
 
 ## Use a terminal
 
-A paired destination with no command opens a new login shell. `doras box < script.sh` runs the script over a pipe instead. The usual `-t`, `-T`, `-n`, `-l`, `-v` and `-q` flags work without OpenSSH, and so do `-o BatchMode`, `ConnectTimeout`, `StrictHostKeyChecking`, `UserKnownHostsFile`, `ServerAliveInterval`, `ServerAliveCountMax` and `ControlPath=none`. The pinned host is always checked, whatever the host key options say. Port forwards, jump hosts and `-i` still need `--compat`. Use `tty` to choose a program, connection settings or prediction policy. Use [run](#run-a-command) when you need the exact output bytes.
+A paired destination with no command opens a new login shell. `doras box < script.sh` runs the script over a pipe instead. The usual `-t`, `-T`, `-n`, `-l`, `-v`, `-q`, `-a`, `-x` and `-C` flags work without OpenSSH, and so do `-o BatchMode`, `ConnectTimeout`, `ConnectionAttempts`, `StrictHostKeyChecking`, `UserKnownHostsFile`, `ServerAliveInterval`, `ServerAliveCountMax`, `LogLevel` and `ControlPath=none`. The pinned host is always checked, whatever the host key options say. With `ConnectionAttempts=30`, doras waits for a machine that is still starting. Port forwards, jump hosts and `-i` need [ssh](#use-it-in-place-of-ssh). Use `tty` to choose a program, connection settings or prediction policy. Use [run](#run-a-command) when you need the exact output bytes.
 
 ```sh
 doras box
@@ -159,7 +180,7 @@ doras connections --close
 
 - `run` preserves each argument and leaves stdin alone unless given `--stdin` or `--script`. Scripts go to `/bin/sh -s`. Use `--script -` to read one from stdin.
 - Plain `doras box 'command'` runs shell syntax and forwards stdin. `doras -- run 'pwd'` selects a host called `run`.
-- Commands start in the account's home directory with the host's own settings, from `/etc/environment` and its locale file. The first command on a connection reads PATH from your login shell. Shell functions and aliases are not exported.
+- Commands start in the account's home directory with the host's own settings, from `/etc/environment` and its locale file. The first command on a connection reads PATH from your login shell. `doras run` starts no shell, so your shell functions and aliases do not exist there. `doras box command` uses your shell, which reads the same startup files as under ssh.
 - QUIC is preferred. If UDP fails, the client can use the same native protocol over TLS and TCP. Force either with `--transport quic` or `--transport tcp`. Login and the wait for the first command reply each have a five-second deadline by default. Change it with `--connect-timeout`.
 - Clients with a private runtime directory share a connection for three minutes idle and up to an hour of new calls. `--no-share` makes a fresh one. Closing a helper prevents new calls and lets active commands finish.
 - `run` waits for EOF or 200 ms of quiet on inherited pipes after the main process exits. It reports a detached pipe. Later output from a background child is discarded. Plain shell commands wait for EOF.
